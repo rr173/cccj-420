@@ -76,6 +76,12 @@ class ExchangeService:
         # print-shop backend installs a guard that rejects print-shop
         # generated item ids so they can only enter the counter via delivery.
         self.sticker_id_guard = sticker_id_guard
+        # Optional predicate installed by the shuttle-transfer backend:
+        # returns True while a sticker has an unfinished transfer.  Such
+        # stickers cannot be scanned out, registered for new sessions or
+        # picked into new exchange orders until the transfer completes or is
+        # cancelled; old active entries stay active and are re-evaluated.
+        self.transfer_blocker: Callable[[str], bool] | None = None
         # The existing stamped-work authority.  Nothing in the exchange
         # service ever guesses a seal: it reads this replica's status.
         self.sticker_server = Server(canvas, now="exchange-tick")
@@ -394,8 +400,12 @@ class ExchangeService:
                     )
             # Read-only eligibility: ownership is captured at submission, so
             # an entry whose sticker changed hands is simply stale here and
-            # a journal event records that fact.
-            eligible, stale_ids = self._eligible_entries(session)
+            # a journal event records that fact.  Entries whose sticker is
+            # temporarily under an unfinished shuttle transfer are *deferred*:
+            # they are excluded from this packing but remain active and are
+            # judged again by the same ownership eligibility after the
+            # transfer completes or is cancelled.
+            eligible, stale_ids, deferred_ids = self._eligible_entries(session)
             solver_input = [
                 {
                     "student": e["student"],
@@ -462,6 +472,7 @@ class ExchangeService:
                 "status": "opened",
                 "order": self._order_view_from_parts(order_event, circles),
                 "excluded_entries": sorted(stale_ids),
+                "deferred_entries": sorted(deferred_ids),
             }
             return events, response
 
@@ -570,6 +581,13 @@ class ExchangeService:
                 raise ExchangeError(
                     "sticker_reserved",
                     "a reserved sticker cannot be collected until its circle settles or cancels",
+                )
+            if self._transfer_blocks(sticker_id):
+                raise ExchangeError(
+                    "sticker_in_transfer",
+                    "the sticker is on an unfinished school shuttle transfer and "
+                    "can only be collected at the target counter after delivery completes",
+                    409,
                 )
             receipt_id = digest("R", {
                 "sticker": sticker_id,
@@ -690,7 +708,18 @@ class ExchangeService:
             )
         if self._is_reserved(sticker_id):
             raise ExchangeError("sticker_reserved", "the sticker is reserved by an open order")
+        if self._transfer_blocks(sticker_id):
+            raise ExchangeError(
+                "sticker_in_transfer",
+                "the sticker is on an unfinished shuttle transfer; no new exchange "
+                "registration or replacement is allowed until it completes or is cancelled",
+                409,
+            )
         return sticker
+
+    def _transfer_blocks(self, sticker_id: str) -> bool:
+        """True when the shuttle backend reports an unfinished transfer."""
+        return self.transfer_blocker is not None and bool(self.transfer_blocker(sticker_id))
 
     def _is_reserved(self, sticker_id: str) -> bool:
         for order in self.orders.values():
@@ -709,20 +738,37 @@ class ExchangeService:
             return False
         if sticker["owner"] != entry["student"]:
             return False
-        return not self._is_reserved(entry["sticker"])
+        if self._is_reserved(entry["sticker"]):
+            return False
+        # A sticker under an unfinished shuttle transfer cannot be picked
+        # into a new order; the caller separates these as deferred entries so
+        # they are never marked stale.
+        if self._transfer_blocks(entry["sticker"]):
+            return False
+        return True
 
-    def _eligible_entries(self, session: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-        """Return (usable entries, stale entry ids) without mutating state."""
+    def _eligible_entries(
+        self, session: Mapping[str, Any]
+    ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+        """Return ``(usable, stale, deferred)`` entry ids without mutation.
+
+        ``deferred`` entries are active registrations temporarily blocked by
+        an unfinished shuttle transfer; they must not be marked stale and
+        remain eligible once the transfer ends.
+        """
         eligible: list[dict[str, Any]] = []
         stale: list[str] = []
+        deferred: list[str] = []
         for entry in session["entries"].values():
             if entry["status"] != "active":
                 continue
             if self._entry_is_eligible(entry):
                 eligible.append(entry)
+            elif self._transfer_blocks(entry["sticker"]):
+                deferred.append(entry["id"])
             else:
                 stale.append(entry["id"])
-        return eligible, stale
+        return eligible, stale, deferred
 
     def _require_pending_circle(self, circle_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         _require_nonempty_str(circle_id, "circle_id")
@@ -762,6 +808,15 @@ class ExchangeService:
                 "transfers": [],
                 "receipt": None,
             }
+            return
+        if etype == "sticker_counter_projected":
+            # Rebuildable projection driven by the shuttle journal when a
+            # transfer leg is signed (intermediate or target) or cancelled.
+            # It is not itself written to exchange.journal; shuttle replay
+            # re-applies every projection after exchange history is replayed.
+            sticker = self.stickers.get(event["sticker_id"])
+            if sticker is not None:
+                sticker["counter"] = event["counter"]
             return
         if etype == "session_created":
             self.sessions[event["session_id"]] = {

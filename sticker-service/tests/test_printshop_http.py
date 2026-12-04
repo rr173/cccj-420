@@ -64,6 +64,8 @@ class CombinedHttpCase(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.shutdown()
         self.thread.join(timeout=5)
+        if hasattr(self.server, "shuttle"):
+            self.server.shuttle.close()
         self.server.printshop.close()
         self.server.service.close()
         self.server.server_close()
@@ -310,6 +312,8 @@ class HttpRestartCase(unittest.TestCase):
             # Clean restart with the same data directory.
             server.shutdown()
             thread.join(timeout=5)
+            if hasattr(server, "shuttle"):
+                server.shuttle.close()
             server.printshop.close()
             server.service.close()
             server.server_close()
@@ -345,6 +349,8 @@ class HttpRestartCase(unittest.TestCase):
                 server.shutdown()
                 if thread is not None:
                     thread.join(timeout=5)
+                if hasattr(server, "shuttle"):
+                    server.shuttle.close()
                 server.printshop.close()
                 server.service.close()
                 server.server_close()

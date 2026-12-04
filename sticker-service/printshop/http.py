@@ -29,6 +29,8 @@ from urllib.parse import urlparse
 from exchange.http import ExchangeHandler, _write_json
 from exchange.service import ExchangeError
 
+from shuttle.http import shuttle_get, shuttle_post
+
 from .counter import open_combined
 from .service import PrintShopError, PrintShopService
 
@@ -206,6 +208,8 @@ class CombinedHandler(ExchangeHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = _path(self)
+        if shuttle_get(self, path):
+            return
         ps_get_exact = {
             "/health": self._combined_health,
             "/printshop/snapshot": lambda: _write_json(self, 200, self.ps.snapshot()),
@@ -247,11 +251,13 @@ class CombinedHandler(ExchangeHandler):
         _write_json(self, 200, {
             "status": "ok",
             "canvas": self.service.canvas,
-            "backends": ["printshop", "exchange-counter"],
+            "backends": ["printshop", "exchange-counter", "shuttle"],
         })
 
     def do_POST(self) -> None:  # noqa: N802
         path = _path(self)
+        if shuttle_post(self, path):
+            return
         ps_routes = {
             "/reservations": self._post_register,
             "/reservations/cancel": self._post_cancel,
@@ -318,12 +324,16 @@ def build_combined_server(
     data_dir: str, *, host: str = "127.0.0.1", port: int = 8090,
     canvas: str = "canvas-1", verbose: bool = False,
 ) -> ThreadingHTTPServer:
-    """One process serving print-shop + the existing exchange backend."""
+    """One process serving print-shop + exchange + shuttle transfer routes."""
+    from shuttle.bootstrap import attach_shuttle
+
     exchange, ps = open_combined(data_dir, canvas=canvas)
+    shuttle = attach_shuttle(exchange, data_dir, canvas=canvas)
 
     server = ThreadingHTTPServer((host, port), CombinedHandler)
     server.service = exchange  # type: ignore[attr-defined]
     server.printshop = ps  # type: ignore[attr-defined]
+    server.shuttle = shuttle  # type: ignore[attr-defined]
     server.verbose = verbose  # type: ignore[attr-defined]
     server.allow_reuse_address = True
     return server
@@ -352,10 +362,12 @@ def main(argv: list[str] | None = None) -> None:
             args.data_dir, host=args.host, port=args.port,
             canvas=args.canvas, verbose=args.verbose,
         )
-        print(f"print-shop + exchange counter listening on http://{args.host}:{args.port} "
+        print(f"print-shop + exchange counter + shuttle listening on http://{args.host}:{args.port} "
               f"(data: {args.data_dir})")
         print("print-shop routes: /reservations /shortage /print-plan /print-orders "
               "/print-orders/accept /print-orders/stop /reservations/deliver /items /deliveries")
+        print("shuttle routes: /shuttle/trips /shuttle/clock/advance /shuttle/trips/depart "
+              "/shuttle/trips/stop /shuttle/signoffs /shuttle/transfers ...")
         print("existing entries unchanged: /bundles /stickers /claims /sessions /entries ...")
 
     def shutdown(*_: Any) -> None:
@@ -368,6 +380,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         server.serve_forever()
     finally:
+        if hasattr(server, "shuttle"):
+            server.shuttle.close()  # type: ignore[attr-defined]
         if hasattr(server, "printshop"):
             server.printshop.close()  # type: ignore[attr-defined]
         if hasattr(server, "service"):
