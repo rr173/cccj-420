@@ -65,11 +65,17 @@ def _require_nonempty_str(value: Any, field: str) -> str:
 class ExchangeService:
     """In-process, thread-safe authority for one exchange canvas."""
 
-    def __init__(self, data_dir: str, canvas: str = "canvas-1") -> None:
+    def __init__(self, data_dir: str, canvas: str = "canvas-1",
+                 sticker_id_guard: Callable[[str], None] | None = None,
+                 replay: bool = True) -> None:
         self.data_dir = os.path.abspath(data_dir)
         os.makedirs(self.data_dir, exist_ok=True)
         self.canvas = canvas
         self.lock = threading.RLock()
+        # Optional guard for manual counter registration.  The combined
+        # print-shop backend installs a guard that rejects print-shop
+        # generated item ids so they can only enter the counter via delivery.
+        self.sticker_id_guard = sticker_id_guard
         # The existing stamped-work authority.  Nothing in the exchange
         # service ever guesses a seal: it reads this replica's status.
         self.sticker_server = Server(canvas, now="exchange-tick")
@@ -82,6 +88,17 @@ class ExchangeService:
         self.requests: dict[str, dict[str, str]] = {}
         self._counters: dict[str, int] = {"session": 0, "order": 0}
         self.journal = Journal(os.path.join(self.data_dir, JOURNAL_NAME))
+        if replay:
+            self.replay_journal()
+
+    def replay_journal(self) -> None:
+        """Rebuild domain state and the idempotency table from the journal.
+
+        The combined print-shop bootstrap calls this *after* the print-shop
+        journal has replayed its deliveries and projected the generated
+        stickers into this counter, so exchange events such as scan-outs that
+        reference print-shop item ids resolve during replay.
+        """
         for event in self.journal.read_all():
             self._apply(event)
 
@@ -187,6 +204,8 @@ class ExchangeService:
             _require_nonempty_str(work_id, "work_id")
             _require_nonempty_str(owner, "owner")
             _require_nonempty_str(counter, "counter")
+            if self.sticker_id_guard is not None:
+                self.sticker_id_guard(sticker_id)
             if sticker_id in self.stickers:
                 raise ExchangeError("sticker_exists", f"physical id {sticker_id} is already registered")
             if not self.is_sealed(work_id):

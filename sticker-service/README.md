@@ -10,6 +10,14 @@
 逐圈确认后一次性转手，最后到实际寄存柜台扫码领取。详见
 [`docs/exchange.md`](docs/exchange.md) 与 [`docs/exchange-design.md`](docs/exchange-design.md)。
 
+在同一套约定上还有**学校印房补印后端**（`printshop` 包）：汇总未取消、未交付
+预订的逐款缺口（扣除合格实物与印单待验格），按「总费用最低 → 超缺口格数
+最少 → 版式编号计数向量字典序最小」求最优排版开单；按纸号/格号分批验收
+合格或废品、可停印使未验格失效；发放时按登记顺序为更早预订逐款保留，
+套包足额才原子交付到同一寄存柜台，印房实物号可追溯到唯一合格格且不能被
+人工寄存入口另行登记；学生随后沿用现有领取（`/claims`）与交换（`/entries`）
+入口。详见 [`docs/printshop.md`](docs/printshop.md)。
+
 实现是无第三方依赖的纯 Python，全部作画记录内容寻址（sha256），设计见
 [`docs/design.md`](docs/design.md)。
 
@@ -30,6 +38,14 @@ python3 -m exchange.demo
 
 # 交换会：本地 HTTP 后端（写操作带请求号，同号同内容重送返回原应答）
 python3 -m exchange.http --data-dir ./exchange-data --port 8080
+
+# 印房：一条命令复跑完整补印/验收/停印/FIFO 发放/柜台衔接叙事
+python3 -m printshop.demo
+
+# 印房：组合 HTTP 后端（印房路由 + 现有 exchange 路由同端口，默认 8090）
+python3 -m printshop.http --data-dir ./printshop-data --port 8090
+# 仅印房（独立盖章权威 + 内存柜台）：
+python3 -m printshop.http --printshop-only --data-dir ./printshop-only-data --port 8091
 ```
 
 > 不需要安装依赖，也不需要在项目目录内运行解释器加载外部文件；`sticker`
@@ -52,9 +68,18 @@ exchange/
   http.py            标准库线程化 HTTP 入口
   fixtures.py     用原作画流程造盖章作品的测试夹具
   demo.py         可复跑的完整交换会场景
+printshop/
+  solver.py       缺口排印精确优化（费用 → 超格数 → 编号计数向量字典序，记忆化 DP + 暴力对拍）
+  service.py      印房领域服务：预订、缺口汇总、开单、分批验收、停印、FIFO 发放、请求号幂等
+  journal.py      印房事件日志（与 exchange.journal 同校验/fsync 契约）
+  counter.py      交付包投影进现有 exchange 寄存柜台；组合引导 open_combined（重启重放顺序）
+  http.py         组合 HTTP 入口（印房 + 原 exchange 路由同端口）与 --printshop-only 入口
+  demo.py         可复跑的完整印房叙事（坏格补印、停印、FIFO、领取/交换衔接、重启）
 tests/test_service.py
+tests/test_server.py
 tests/test_exchange_*.py
-docs/design.md  docs/exchange.md  docs/exchange-design.md
+tests/test_printshop_solver.py  tests/test_printshop_service.py  tests/test_printshop_http.py
+docs/design.md  docs/exchange.md  docs/exchange-design.md  docs/printshop.md
 ```
 
 ## 三种结果的复跑方式
